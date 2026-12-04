@@ -38,6 +38,8 @@ import {
 import i18n from "./locales/i18n.js"
 
 type Role = "host" | "display" | "blue_button" | "red_button" | "pending"
+type GameTheme = "classic" | "christmas" | "valentines"
+const gameThemes: GameTheme[] = ["classic", "christmas", "valentines"]
 type Device = {
   id: string
   role: Role
@@ -236,6 +238,7 @@ const snapshot = (room: Room, privateView = false) => ({
   code: room.game.code,
   name: room.game.name,
   mode: room.game.mode,
+  theme: room.game.theme,
   activeTeam: room.game.activeTeam,
   activePlayerId: room.game.activePlayerId,
   activePlayer: (() => {
@@ -326,7 +329,7 @@ function calculatePoints(
   if (!total) throw new Error("question_votes_required")
   const exact = answers.map((answer) => (answer.votes * 100) / total)
   const points = exact.map(Math.floor)
-  let remaining = 100 - points.reduce((sum, value) => sum + value, 0)
+  const remaining = 100 - points.reduce((sum, value) => sum + value, 0)
   const order = exact
     .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
     .sort(
@@ -513,6 +516,8 @@ function emitState(io: Server, room: Room) {
 app.get(["/health", "/api/health"], (_req, res) => res.json({ ok: true, service: "people-says" }))
 app.post("/api/rooms", async (req, res) => {
   try {
+    if (req.body?.theme !== undefined && !gameThemes.includes(req.body.theme))
+      throw new Error("invalid_theme")
     const configs: RoundConfig[] = (
       Array.isArray(req.body?.rounds) ? req.body.rounds : [10, 8, 6, 5, 4]
     ).map((item: unknown) =>
@@ -567,11 +572,9 @@ app.post("/api/rooms", async (req, res) => {
       const prepared = hasRequestedQuestion
         ? await prepareQuestion(requestedId, configs[index].answerCount, categoryIds)
         : await (async () => {
-            const candidate = await candidateQuestion(
-              configs[index].answerCount,
-              categoryIds,
-              [...usedQuestionIds]
-            )
+            const candidate = await candidateQuestion(configs[index].answerCount, categoryIds, [
+              ...usedQuestionIds,
+            ])
             if (!Number.isInteger(candidate.id)) throw new Error("question_not_found")
             return prepareQuestion(candidate.id, configs[index].answerCount, categoryIds)
           })()
@@ -597,6 +600,7 @@ app.post("/api/rooms", async (req, res) => {
       code,
       name: req.body?.name ?? "La gente dice",
       mode: ["classic", "auto"].includes(req.body?.mode) ? req.body.mode : "classic",
+      theme: (req.body?.theme ?? "classic") as GameTheme,
       phase: state.phase,
       hostToken,
     })
@@ -703,6 +707,7 @@ app.post("/api/rooms", async (req, res) => {
       hostToken,
       deviceToken: token(),
       mode: game.mode,
+      theme: game.theme,
       state: publicState(state),
       question: {
         id: selected.question.id,
@@ -780,11 +785,15 @@ app.patch("/api/rooms/:code", async (req, res) => {
   if (!auth(req, room.game)) return res.status(403).json({ error: "host_required" })
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : room.game.name
   const mode = req.body?.mode
+  const theme = req.body?.theme
   if (!name) return res.status(400).json({ error: "game_name_required" })
   if (mode !== undefined && !["classic", "auto"].includes(mode))
     return res.status(400).json({ error: "invalid_mode" })
+  if (theme !== undefined && !gameThemes.includes(theme))
+    return res.status(400).json({ error: "invalid_theme" })
   room.game.name = name
   if (mode !== undefined) room.game.mode = mode
+  if (theme !== undefined) room.game.theme = theme
   await room.game.save()
   return res.json(snapshot(room, true))
 })
@@ -1431,146 +1440,146 @@ async function broadcastPresence(room: Room) {
 }
 io.on("connection", (socket) => {
   void redisAdapterReady.then(() => {
-  socket.on(
-    "room:join",
-    async (payload: {
-      code: string
-      role: Role
-      name?: string
-      deviceType?: string
-      deviceToken?: string
-      hostToken?: string
-    }) => {
-      const room = await loadRoom(payload.code)
-      if (!room) return socket.emit("game:error", { error: "room_not_found" })
-      await syncDevices(room)
-      const id = payload.deviceToken ?? socket.id
-      const existing = room.devices.get(id)
-      const name = payload.name?.trim() || "Dispositivo"
-      const controller = existing?.controller || payload.hostToken === room.game.hostToken
-      if (
-        payload.role !== "host" &&
-        !controller &&
-        ![...room.devices.values()].some((device) => device.controller || device.role === "host")
-      )
-        return socket.emit("game:error", { error: "controller_not_connected" })
-      const occupant =
-        payload.role !== "pending"
-          ? [...room.devices.values()].find(
-              (device) => device.role === payload.role && device.id !== id
-            )
-          : undefined
-      if (occupant && payload.hostToken !== room.game.hostToken)
-        return socket.emit("game:error", { error: "role_taken" })
-      if (occupant) {
-        occupant.role = "pending"
-        await saveDevicePresence(room, occupant)
-        io.to(`device:${occupant.id}`).emit("device:role-replaced", {
-          message: "El dispositivo principal reasignó tu rol. Selecciona otro para continuar.",
-        })
-      }
-      if (!room.devices.has(id) && room.devices.size >= 4)
-        return socket.emit("game:error", { error: "room_full" })
-      room.devices.set(id, {
-        id,
-        role: payload.role,
-        name,
-        deviceType: payload.deviceType ?? "desktop",
-        connectedAt: Date.now(),
-        socketId: socket.id,
-        controller,
-      })
-      await saveDevicePresence(room, room.devices.get(id)!)
-      socket.data.room = room.game.code
-      socket.data.role = payload.role
-      socket.data.deviceId = id
-      socket.join(room.game.code)
-      socket.join(`device:${id}`)
-      socket.emit("room:snapshot", snapshot(room, payload.role === "host"))
-      await broadcastPresence(room)
-    }
-  )
-  socket.on(
-    "game:action",
-    async (payload: {
-      code: string
-      hostToken?: string
-      action: {
-        type: string
-        team?: TeamId
-        index?: number
-        winner?: TeamId | "play" | "pass"
-        answerIndex?: number
-        answerText?: string
-      }
-    }) => {
-      const room = await loadRoom(payload.code)
-      const socketRole = socket.data.role as Role | undefined
-      if (!room || (payload.hostToken !== room.game.hostToken && socketRole !== "host"))
-        return socket.emit("game:error", { error: "host_required" })
-      try {
-        const actionPhase = room.state.phase
-        await applyAction(room, payload.action)
-        if (payload.action.type === "strike" && payload.action.team) {
-          const updatedState = room.state
-          const count =
-            actionPhase === "steal"
-              ? 1
-              : actionPhase === "turn"
-                ? updatedState.strikes[payload.action.team]
-                : (updatedState.faceoffStrikes?.[payload.action.team] ?? 1)
-          io.to(room.game.code).emit("game:strike", { count, team: payload.action.team })
-        }
-        if (payload.action.type === "reveal_answer")
-          io.to(room.game.code).emit("game:answer-revealed", { index: payload.action.index })
-        emitState(io, room)
-        scheduleAuto(room)
-      } catch (error) {
-        socket.emit("game:error", {
-          error: error instanceof Error ? error.message : "invalid_action",
-        })
-      }
-    }
-  )
-  socket.on("buzzer:press", async (payload: { code: string; team: TeamId }) => {
-    const room = await loadRoom(payload.code)
-    if (!room || room.buzzerWinner)
-      return room && socket.emit("buzzer:locked", { winner: room.buzzerWinner })
-    room.buzzerWinner = payload.team
-    const state = room.state as StoredState
-    if (["faceoff", "tiebreaker"].includes(state.phase))
-      state.faceoff = {
-        ...(state.faceoff ?? {}),
-        bluePlayer: state.faceoff?.bluePlayer ?? currentPlayer(state, "blue"),
-        redPlayer: state.faceoff?.redPlayer ?? currentPlayer(state, "red"),
-        firstTeam: payload.team,
-        activeTeam: payload.team,
-      }
-    await persist(room, state)
-    io.to(room.game.code).emit("buzzer:winner", { winner: payload.team })
-    emitState(io, room)
-  })
-  socket.on("buzzer:reset", (payload: { code: string }) => {
-    const room = rooms.get(payload.code.toUpperCase())
-    if (room) {
-      room.buzzerWinner = null
-      io.to(room.game.code).emit("buzzer:reset")
-    }
-  })
-  socket.on("disconnect", () => {
-    const room = rooms.get(socket.data.room as string)
-    const id = socket.data.deviceId as string | undefined
-    if (!room || !id) return
-    setTimeout(() => {
-      void (async () => {
+    socket.on(
+      "room:join",
+      async (payload: {
+        code: string
+        role: Role
+        name?: string
+        deviceType?: string
+        deviceToken?: string
+        hostToken?: string
+      }) => {
+        const room = await loadRoom(payload.code)
+        if (!room) return socket.emit("game:error", { error: "room_not_found" })
         await syncDevices(room)
-        if (room.devices.get(id)?.socketId !== socket.id) return
-        room.devices.delete(id)
-        await removeDevicePresence(room, id)
+        const id = payload.deviceToken ?? socket.id
+        const existing = room.devices.get(id)
+        const name = payload.name?.trim() || "Dispositivo"
+        const controller = existing?.controller || payload.hostToken === room.game.hostToken
+        if (
+          payload.role !== "host" &&
+          !controller &&
+          ![...room.devices.values()].some((device) => device.controller || device.role === "host")
+        )
+          return socket.emit("game:error", { error: "controller_not_connected" })
+        const occupant =
+          payload.role !== "pending"
+            ? [...room.devices.values()].find(
+                (device) => device.role === payload.role && device.id !== id
+              )
+            : undefined
+        if (occupant && payload.hostToken !== room.game.hostToken)
+          return socket.emit("game:error", { error: "role_taken" })
+        if (occupant) {
+          occupant.role = "pending"
+          await saveDevicePresence(room, occupant)
+          io.to(`device:${occupant.id}`).emit("device:role-replaced", {
+            message: "El dispositivo principal reasignó tu rol. Selecciona otro para continuar.",
+          })
+        }
+        if (!room.devices.has(id) && room.devices.size >= 4)
+          return socket.emit("game:error", { error: "room_full" })
+        room.devices.set(id, {
+          id,
+          role: payload.role,
+          name,
+          deviceType: payload.deviceType ?? "desktop",
+          connectedAt: Date.now(),
+          socketId: socket.id,
+          controller,
+        })
+        await saveDevicePresence(room, room.devices.get(id)!)
+        socket.data.room = room.game.code
+        socket.data.role = payload.role
+        socket.data.deviceId = id
+        socket.join(room.game.code)
+        socket.join(`device:${id}`)
+        socket.emit("room:snapshot", snapshot(room, payload.role === "host"))
         await broadcastPresence(room)
-      })()
-    }, 350)
-  })
+      }
+    )
+    socket.on(
+      "game:action",
+      async (payload: {
+        code: string
+        hostToken?: string
+        action: {
+          type: string
+          team?: TeamId
+          index?: number
+          winner?: TeamId | "play" | "pass"
+          answerIndex?: number
+          answerText?: string
+        }
+      }) => {
+        const room = await loadRoom(payload.code)
+        const socketRole = socket.data.role as Role | undefined
+        if (!room || (payload.hostToken !== room.game.hostToken && socketRole !== "host"))
+          return socket.emit("game:error", { error: "host_required" })
+        try {
+          const actionPhase = room.state.phase
+          await applyAction(room, payload.action)
+          if (payload.action.type === "strike" && payload.action.team) {
+            const updatedState = room.state
+            const count =
+              actionPhase === "steal"
+                ? 1
+                : actionPhase === "turn"
+                  ? updatedState.strikes[payload.action.team]
+                  : (updatedState.faceoffStrikes?.[payload.action.team] ?? 1)
+            io.to(room.game.code).emit("game:strike", { count, team: payload.action.team })
+          }
+          if (payload.action.type === "reveal_answer")
+            io.to(room.game.code).emit("game:answer-revealed", { index: payload.action.index })
+          emitState(io, room)
+          scheduleAuto(room)
+        } catch (error) {
+          socket.emit("game:error", {
+            error: error instanceof Error ? error.message : "invalid_action",
+          })
+        }
+      }
+    )
+    socket.on("buzzer:press", async (payload: { code: string; team: TeamId }) => {
+      const room = await loadRoom(payload.code)
+      if (!room || room.buzzerWinner)
+        return room && socket.emit("buzzer:locked", { winner: room.buzzerWinner })
+      room.buzzerWinner = payload.team
+      const state = room.state as StoredState
+      if (["faceoff", "tiebreaker"].includes(state.phase))
+        state.faceoff = {
+          ...(state.faceoff ?? {}),
+          bluePlayer: state.faceoff?.bluePlayer ?? currentPlayer(state, "blue"),
+          redPlayer: state.faceoff?.redPlayer ?? currentPlayer(state, "red"),
+          firstTeam: payload.team,
+          activeTeam: payload.team,
+        }
+      await persist(room, state)
+      io.to(room.game.code).emit("buzzer:winner", { winner: payload.team })
+      emitState(io, room)
+    })
+    socket.on("buzzer:reset", (payload: { code: string }) => {
+      const room = rooms.get(payload.code.toUpperCase())
+      if (room) {
+        room.buzzerWinner = null
+        io.to(room.game.code).emit("buzzer:reset")
+      }
+    })
+    socket.on("disconnect", () => {
+      const room = rooms.get(socket.data.room as string)
+      const id = socket.data.deviceId as string | undefined
+      if (!room || !id) return
+      setTimeout(() => {
+        void (async () => {
+          await syncDevices(room)
+          if (room.devices.get(id)?.socketId !== socket.id) return
+          room.devices.delete(id)
+          await removeDevicePresence(room, id)
+          await broadcastPresence(room)
+        })()
+      }, 350)
+    })
   })
 })
 database.authenticate().catch((error) => {
