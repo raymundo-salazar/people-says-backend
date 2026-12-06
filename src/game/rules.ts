@@ -4,7 +4,15 @@ export type RoundConfig = { answerCount: number; multiplier: 1 | 2 | 3 }
 export type TeamConfig = { id: TeamId; name: string; players: string[] }
 export type SurveyAnswer = { text: string; points: number; position: number }
 export type Phase =
-  "lobby" | "faceoff" | "decision" | "turn" | "steal" | "round_result" | "tiebreaker" | "final"
+  | "lobby"
+  | "waiting"
+  | "faceoff"
+  | "decision"
+  | "turn"
+  | "steal"
+  | "round_result"
+  | "tiebreaker"
+  | "final"
 export type GameState = {
   phase: Phase
   roundIndex: number

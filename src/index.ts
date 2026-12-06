@@ -1038,6 +1038,12 @@ async function applyAction(
     }
     state.faceoff = undefined
     state.stealTeam = null
+    state.phase = "waiting"
+    return persist(room, state)
+  }
+  if (input.type === "start_round") {
+    if (state.phase !== "waiting") throw new Error("round_start_not_available")
+    room.buzzerWinner = null
     state.phase = "faceoff"
     prepareFaceoff(state)
     return persist(room, state)
@@ -1366,6 +1372,7 @@ async function applyAction(
 function scheduleAuto(room: Room) {
   if (room.game.mode !== "auto") return
   if (room.autoTimer) clearTimeout(room.autoTimer)
+  if (["lobby", "waiting"].includes(room.state.phase)) return
   room.autoTimer = setTimeout(async () => {
     const state = room.state as StoredState
     try {
