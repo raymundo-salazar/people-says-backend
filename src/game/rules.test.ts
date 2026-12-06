@@ -1,6 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createInitialState, finishRound, validateAnswers, validateRoundConfigs } from "./rules.js"
+import {
+  createInitialState,
+  finishRound,
+  startTiebreaker,
+  validateAnswers,
+  validateRoundConfigs,
+} from "./rules.js"
 
 test("valida que las respuestas sumen 100 y no repitan puntos", () => {
   assert.deepEqual(
@@ -46,4 +52,15 @@ test("un empate al final regresa a enfrentamiento extraordinario", () => {
     ]
   )
   assert.equal(finishRound({ ...state, pot: 10 }, "blue").phase, "final")
+})
+test("starts every tiebreaker in the waiting phase", () => {
+  const state = createInitialState(
+    [{ answerCount: 10, multiplier: 1 }],
+    [
+      { id: "blue", name: "Blue", players: ["Ana"] },
+      { id: "red", name: "Red", players: ["Luis"] },
+    ]
+  )
+  const tiedState = { ...state, scores: { blue: 10, red: 10 } }
+  assert.equal(startTiebreaker(tiedState).phase, "waiting")
 })

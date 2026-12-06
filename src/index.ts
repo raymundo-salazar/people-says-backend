@@ -1363,8 +1363,7 @@ async function applyAction(
     state.control = null
     state.faceoff = undefined
     state.stealTeam = null
-    state.phase = "faceoff"
-    prepareFaceoff(state)
+    state.phase = "waiting"
     return persist(room, state)
   }
   throw new Error("unsupported_action")

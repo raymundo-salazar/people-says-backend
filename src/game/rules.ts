@@ -146,7 +146,7 @@ export function startTiebreaker(state: GameState, answerCount = 5): GameState {
     ...state,
     roundConfigs,
     roundIndex: roundConfigs.length - 1,
-    phase: "faceoff",
+    phase: "waiting",
     control: null,
     revealed: [],
     strikes: { blue: 0, red: 0 },
