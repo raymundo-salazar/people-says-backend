@@ -2,6 +2,7 @@ export type TeamId = "blue" | "red"
 export type GameMode = "classic" | "auto"
 export type RoundConfig = { answerCount: number; multiplier: 1 | 2 | 3 }
 export type TeamConfig = { id: TeamId; name: string; players: string[] }
+export type ParticipantScore = { name: string; points: number }
 export type SurveyAnswer = { text: string; points: number; position: number }
 export type Phase =
   | "lobby"
@@ -18,6 +19,7 @@ export type GameState = {
   roundIndex: number
   roundConfigs: RoundConfig[]
   teams: [TeamConfig, TeamConfig]
+  participantScores?: Record<TeamId, ParticipantScore[]>
   scores: Record<TeamId, number>
   turnIndex: Record<TeamId, number>
   control: TeamId | null
@@ -80,6 +82,10 @@ export function createInitialState(
     roundIndex: 0,
     roundConfigs,
     teams,
+    participantScores: {
+      blue: teams[0].players.map((name) => ({ name, points: 0 })),
+      red: teams[1].players.map((name) => ({ name, points: 0 })),
+    },
     scores: { blue: 0, red: 0 },
     turnIndex: { blue: 0, red: 0 },
     control: null,

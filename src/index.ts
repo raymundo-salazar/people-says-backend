@@ -221,7 +221,26 @@ async function normalizedState(game: Game): Promise<StoredState> {
     const question = await Question.findByPk(state.questionId)
     state.questionPrompt = question?.prompt ?? ""
   }
+  state.participantScores = await participantScoresForGame(game.id)
   return state
+}
+async function participantScoresForGame(gameId: number) {
+  const rows = await database.query<{
+    color: TeamId
+    name: string
+    points: number | string
+  }>(
+    "SELECT teams.color, players.name, COALESCE(SUM(question_responses.awarded_points), 0) AS points FROM players JOIN teams ON teams.id = players.team_id LEFT JOIN question_responses ON question_responses.player_id = players.id AND question_responses.game_id = :gameId WHERE teams.game_id = :gameId GROUP BY teams.color, players.id, players.name, players.sort_order ORDER BY teams.color, players.sort_order",
+    { replacements: { gameId }, type: QueryTypes.SELECT }
+  )
+  return {
+    blue: rows
+      .filter((row) => row.color === "blue")
+      .map((row) => ({ name: row.name, points: Number(row.points) })),
+    red: rows
+      .filter((row) => row.color === "red")
+      .map((row) => ({ name: row.name, points: Number(row.points) })),
+  }
 }
 const auth = (req: Request, game: Game) =>
   req.header("x-host-token") === game.hostToken ||
@@ -503,6 +522,7 @@ async function persist(room: Room, state: Record<string, unknown>) {
         },
       }
     )
+  typed.participantScores = await participantScoresForGame(room.game.id)
   await room.game.save()
   return state
 }
