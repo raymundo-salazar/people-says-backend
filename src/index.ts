@@ -230,7 +230,7 @@ async function participantScoresForGame(gameId: number) {
     name: string
     points: number | string
   }>(
-    "SELECT teams.color, players.name, COALESCE(SUM(question_responses.awarded_points), 0) AS points FROM players JOIN teams ON teams.id = players.team_id LEFT JOIN question_responses ON question_responses.player_id = players.id AND question_responses.game_id = :gameId WHERE teams.game_id = :gameId GROUP BY teams.color, players.id, players.name, players.sort_order ORDER BY teams.color, players.sort_order",
+    "SELECT teams.color, players.name, COALESCE(game_player_scores.points, 0) AS points FROM players JOIN teams ON teams.id = players.team_id LEFT JOIN game_player_scores ON game_player_scores.player_id = players.id AND game_player_scores.game_id = :gameId WHERE teams.game_id = :gameId ORDER BY teams.color, players.sort_order",
     { replacements: { gameId }, type: QueryTypes.SELECT }
   )
   return {
@@ -242,6 +242,40 @@ async function participantScoresForGame(gameId: number) {
       .map((row) => ({ name: row.name, points: Number(row.points) })),
   }
 }
+async function ensureParticipantScores(gameId: number) {
+  const players = await database.query<{ id: number }>(
+    "SELECT players.id FROM players JOIN teams ON teams.id = players.team_id WHERE teams.game_id = :gameId",
+    { replacements: { gameId }, type: QueryTypes.SELECT }
+  )
+  for (const player of players)
+    await database.query(
+      "INSERT INTO game_player_scores (game_id, player_id, points, created_at, updated_at) VALUES (:gameId, :playerId, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (game_id, player_id) DO NOTHING",
+      { replacements: { gameId, playerId: player.id } }
+    )
+}
+async function incrementParticipantScore(gameId: number, playerId: number | null, points: number) {
+  if (!playerId || !points) return
+  await database.query(
+    "UPDATE game_player_scores SET points = points + :points, updated_at = CURRENT_TIMESTAMP WHERE game_id = :gameId AND player_id = :playerId",
+    { replacements: { gameId, playerId, points } }
+  )
+}
+async function reassignRoundParticipantPoints(
+  gameId: number,
+  gameRoundId: number | null,
+  playerId: number | null,
+  points: number
+) {
+  if (!gameRoundId) return incrementParticipantScore(gameId, playerId, points)
+  const contributions = await database.query<{ playerId: number; points: number | string }>(
+    "SELECT player_id AS playerId, SUM(awarded_points) AS points FROM question_responses WHERE game_id = :gameId AND game_round_id = :gameRoundId AND player_id IS NOT NULL GROUP BY player_id",
+    { replacements: { gameId, gameRoundId }, type: QueryTypes.SELECT }
+  )
+  for (const contribution of contributions)
+    await incrementParticipantScore(gameId, contribution.playerId, -Number(contribution.points))
+  await incrementParticipantScore(gameId, playerId, points)
+}
+const awardStealPoints = reassignRoundParticipantPoints
 const auth = (req: Request, game: Game) =>
   req.header("x-host-token") === game.hostToken ||
   req.body?.hostToken === game.hostToken ||
@@ -495,6 +529,7 @@ async function persist(room: Room, state: Record<string, unknown>) {
         },
       }
     )
+  await ensureParticipantScores(room.game.id)
   await database.query(
     "UPDATE game_runtime_answers SET revealed=false, updated_at=CURRENT_TIMESTAMP WHERE game_id=:gameId",
     { replacements: { gameId: room.game.id } }
@@ -1153,14 +1188,17 @@ async function applyAction(
     if (stealMode) {
       const next = { ...state, revealed: [...state.revealed, input.index!] }
       next.pot = state.pot + answer.points * state.roundConfigs[state.roundIndex].multiplier
+      const playerId = state.playerIds?.[team]?.[state.turnIndex[team]] ?? null
+      const gameRoundId = await currentRoundId(room.game.id, state.roundIndex)
+      await awardStealPoints(room.game.id, gameRoundId, playerId, next.pot)
       await QuestionResponse.create({
         questionId: state.questionId,
         answerId: state.answerIds[input.index!],
         gameId: room.game.id,
-        gameRoundId: await currentRoundId(room.game.id, state.roundIndex),
+        gameRoundId,
         roundIndex: state.roundIndex,
         teamId: state.teamIds?.[team] ?? null,
-        playerId: state.playerIds?.[team]?.[state.turnIndex[team]] ?? null,
+        playerId,
         submittedText: answer.text,
         isValid: true,
         awardedPoints: next.pot,
@@ -1168,6 +1206,8 @@ async function applyAction(
       return persist(room, finishRound(next, team))
     }
     const next = revealAnswer(state, answer, input.index!)
+    const playerId = state.playerIds?.[team]?.[state.turnIndex[team]] ?? null
+    const awardedPoints = answer.points * state.roundConfigs[state.roundIndex].multiplier
     await QuestionResponse.create({
       questionId: state.questionId,
       answerId: state.answerIds[input.index!],
@@ -1175,11 +1215,12 @@ async function applyAction(
       gameRoundId: await currentRoundId(room.game.id, state.roundIndex),
       roundIndex: state.roundIndex,
       teamId: state.teamIds?.[team] ?? null,
-      playerId: state.playerIds?.[team]?.[state.turnIndex[team]] ?? null,
+      playerId,
       submittedText: answer.text,
       isValid: true,
-      awardedPoints: answer.points,
+      awardedPoints,
     })
+    await incrementParticipantScore(room.game.id, playerId, awardedPoints)
     if (faceoffMode) {
       const attempt = state.faceoff ?? {}
       const firstTeam = attempt.firstTeam ?? team
@@ -1214,6 +1255,12 @@ async function applyAction(
 
       const first = state.answers[firstIndex]
       const winner = answer.points > first.points ? team : firstTeam
+      await reassignRoundParticipantPoints(
+        room.game.id,
+        await currentRoundId(room.game.id, state.roundIndex),
+        state.playerIds?.[winner]?.[state.turnIndex[winner]] ?? null,
+        next.pot
+      )
       next.control = winner
       next.phase = "turn"
       next.turnIndex = advancePlayer(next, winner).turnIndex
@@ -1317,14 +1364,17 @@ async function applyAction(
     const awardedPoints = valid
       ? state.pot + answer.points * state.roundConfigs[state.roundIndex].multiplier
       : 0
+    const playerId = state.playerIds?.[state.stealTeam]?.[state.turnIndex[state.stealTeam]] ?? null
+    const gameRoundId = await currentRoundId(room.game.id, state.roundIndex)
+    if (valid) await awardStealPoints(room.game.id, gameRoundId, playerId, awardedPoints)
     await QuestionResponse.create({
       questionId: state.questionId,
       answerId: state.answerIds[answerIndex],
       gameId: room.game.id,
-      gameRoundId: await currentRoundId(room.game.id, state.roundIndex),
+      gameRoundId,
       roundIndex: state.roundIndex,
       teamId: state.teamIds?.[state.stealTeam] ?? null,
-      playerId: state.playerIds?.[state.stealTeam]?.[state.turnIndex[state.stealTeam]] ?? null,
+      playerId,
       submittedText: submittedText || answer.text,
       isValid: valid,
       awardedPoints,
